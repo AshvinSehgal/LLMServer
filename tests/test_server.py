@@ -29,8 +29,8 @@ class FakeEngine:
         self.pieces = pieces
         self.cancelled = []
 
-    def add_request(self, prompt, prompt_token_ids=None):
-        request = types.SimpleNamespace(request_id="r1", output_queue=asyncio.Queue(), max_new_tokens=None, generated_token_ids=[], finish_reason=None, prompt_token_ids=prompt_token_ids)
+    def add_request(self, prompt, prompt_token_ids=None, sampling=None):
+        request = types.SimpleNamespace(request_id="r1", output_queue=asyncio.Queue(), max_new_tokens=None, generated_token_ids=[], finish_reason=None, prompt_token_ids=prompt_token_ids, sampling=sampling)
         self.request = request
         return request
 
@@ -217,3 +217,17 @@ def test_tool_choice_none_ignores_tools_and_tool_messages_reach_the_template():
     assert "tool_calls" not in body["choices"][0]["message"] and "<tool_call>" in body["choices"][0]["message"]["content"]
     chat = tokenizer.last[0]
     assert chat[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Oslo"} and chat[2]["role"] == "tool"
+
+
+def test_submit_turns_temperature_into_sampling_and_leaves_greedy_alone():
+    from server import ChatRequest
+    from utils.sampling import SamplingParams  # noqa: F401
+    messages = [{"role": "user", "content": "hi"}]
+    greedy_body = ChatRequest(messages=messages)
+    sampled_body = ChatRequest(messages=messages, temperature=0.6, top_p=0.9, top_k=20, seed=3)
+    zero_body = ChatRequest(messages=messages, temperature=0)
+    assert greedy_body.temperature is None
+    assert (sampled_body.temperature, sampled_body.top_p, sampled_body.top_k, sampled_body.seed) == (0.6, 0.9, 20, 3)
+    assert zero_body.temperature == 0
+    with pytest.raises(Exception):
+        ChatRequest(messages=messages, temperature=-1)

@@ -19,6 +19,7 @@ from utils.kv_cache import PagedKVCache, KVCacheExhaustedError
 from utils.paged_attention import triton_attention_usable, paged_split_plan, DEFAULT_NUM_SPLITS
 from utils.cuda_graph import CudaGraphDecodeRunner
 from utils import prefix_attention
+from utils.sampling import sample_token
 from utils.fused_ops import fused_ops_usable
 from utils.speculative import SpeculativeDecoder
 
@@ -163,7 +164,9 @@ class Engine:
 
     @torch.inference_mode()
     def run_paged_decode(self, requests):
-        """Greedy next tokens for single-token decode requests, or None if this step must use the gather path."""
+        """Greedy next tokens for single-token decode requests, or None if this step must use the gather path (also when a request samples)."""
+        if any(request.sampling is not None for request in requests):
+            return None
         positions = [request.num_computed_tokens for request in requests]
         if max(positions) + 1 > self.paged_context_limit or any(len(request.block_table) > self.paged_max_blocks for request in requests):
             return None
@@ -208,7 +211,7 @@ class Engine:
             request.num_computed_tokens += self.block_size
             parent_hash = digest
 
-    def add_request(self, prompt, prompt_token_ids=None):
+    def add_request(self, prompt, prompt_token_ids=None, sampling=None):
         self.prune_completed_requests()
         if prompt_token_ids is not None:
             prompt_token_ids = list(prompt_token_ids)
@@ -221,6 +224,7 @@ class Engine:
         request_id = f"req-{uuid.uuid4()}"
         output_queue = asyncio.Queue()
         request = Request(request_id, prompt, prompt_token_ids, self.max_new_tokens, output_queue)
+        request.sampling = sampling if sampling is not None and not sampling.greedy else None
         if self.stream_text and self.byte_level_streaming:
             self.stream_decoders[request_id] = ByteLevelStreamDecoder(self.tokenizer)
         self.active_requests[request.request_id] = request
@@ -293,9 +297,14 @@ class Engine:
             packed=getattr(batch, "packed", False)
             )
 
-    def sample_batch(self, logits):
-        next_token_ids = torch.argmax(logits, dim=-1)
-        return next_token_ids.tolist()
+    def sample_batch(self, logits, requests=None):
+        """Next token per row: greedy, except rows whose request carries sampling parameters."""
+        next_token_ids = torch.argmax(logits, dim=-1).tolist()
+        if requests is not None:
+            for row, request in enumerate(requests):
+                if request.sampling is not None:
+                    next_token_ids[row] = sample_token(logits[row], request.sampling)
+        return next_token_ids
     
     def check_stopping(self, request, token_id):
         if token_id in self.eos_token_ids and not self.ignore_eos:
@@ -337,7 +346,7 @@ class Engine:
     def process_decode_batch(self, scheduler_output):
         if not scheduler_output.decode_requests:
             return
-        if self.speculator is not None and len(scheduler_output.decode_requests) == 1:
+        if self.speculator is not None and len(scheduler_output.decode_requests) == 1 and scheduler_output.decode_requests[0].sampling is None:
             request = scheduler_output.decode_requests[0]
             tokens = self.speculator.step(request)
             if tokens is not None:
@@ -351,7 +360,7 @@ class Engine:
         if next_token_ids is None:
             decode_batch = DecodeBatch(scheduler_output.decode_requests, self.device, self.dtype)
             logits = self.process_batch(decode_batch, list(range(decode_batch.batch_size)))
-            next_token_ids = self.sample_batch(logits)
+            next_token_ids = self.sample_batch(logits, scheduler_output.decode_requests)
         for request, token_id in zip(scheduler_output.decode_requests, next_token_ids):
             request.complete_decode()
             self.accept_generated_token(request, token_id)
@@ -403,7 +412,7 @@ class Engine:
             if request.num_computed_tokens == len(request.prefill_token_ids):
                 request.complete_prefill()
         if final_rows:
-            next_token_ids = self.sample_batch(logits)
+            next_token_ids = self.sample_batch(logits, [prefill_requests[row] for row in final_rows])
             for row, token_id in zip(final_rows, next_token_ids):
                 self.accept_generated_token(prefill_requests[row], token_id)
 

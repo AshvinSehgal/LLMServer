@@ -198,3 +198,7 @@ The 1.7B has no spikes in either mode (int4 19.8 ms, p90 20.8; int8 24.5 ms), so
 New `int4lite` mode drops the int8 copy; rows beyond two go through the int4 kernel two at a time. Cost: first-token time for a 527-token cold prompt rises from 1.4 s to 8.5 s on the 4B; a 24-token prompt on the 8B takes 0.65 s. Qwen3-8B now runs on this Mac: 6.21 GB of weights, 62.7 ms per step, 15.9 tok/s, p90 63.4 ms.
 
 Also fixed: `Engine` took its device from the first parameter, which for a large model on MPS is the embedding table kept on the CPU, so the engine built CPU inputs and the first norm failed with "Passed CPU tensor to MPS op". It now uses the device of the final norm.
+
+## Sampling (v9.48) and what it did to Qwen3-4B's thinking
+
+Requests can now sample (`temperature` > 0 with `top_p`, `top_k`, `seed`); greedy remains the default and the engine's reference behaviour (speculative decoding, CUDA graphs and the vLLM comparisons all stay greedy). Test: Qwen3-4B int4lite, thinking on, a 33-token open question about post-transformer architectures, 1500-token cap. Greedy: thinking had not ended by token 1500. Sampled at 0.6 / 0.95 / 20: seed 1 not ended, seeds 2 and 3 ended thinking at tokens 1422 and 1408, still inside the cap but with the answer not yet written. So sampling removes the repetition risk but does not make a 4B model think briefly: on open questions it spends 1400+ tokens, more than the chat UI's 1024-token default cap. For chat, thinking off (or a higher cap) is the practical answer.

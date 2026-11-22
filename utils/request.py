@@ -59,6 +59,7 @@ class Request:
         self.needs_decode_resume = False
         self.waiting_steps = 0
         self.preemption_count = 0
+        self.sampling = None  # SamplingParams, or None for greedy decoding
 
     @property
     def prefill_token_ids(self):

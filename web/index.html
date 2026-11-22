@@ -112,6 +112,9 @@
   <div id="settings">
     <label>System prompt<textarea id="systemPrompt" placeholder="Optional instructions for the assistant"></textarea></label>
     <label>Max reply tokens<input type="number" id="maxTokens" min="1" step="64" value="1024"></label>
+    <label>Temperature (0 = greedy)<input type="number" id="temperature" min="0" max="2" step="0.1" value="0.6"></label>
+    <label>Top-p<input type="number" id="topP" min="0.05" max="1" step="0.05" value="0.95"></label>
+    <label>Top-k (0 = off)<input type="number" id="topK" min="0" step="5" value="20"></label>
   </div>
   <div id="messages"></div>
   <div id="composer">
@@ -128,7 +131,7 @@
       </label>
       <span id="modelStatus"></span>
     </div>
-    <div id="hint">Enter to send · Shift+Enter for a new line · greedy decoding (temperature is not used)</div>
+    <div id="hint">Enter to send · Shift+Enter for a new line · sampling set in Settings (Qwen's thinking mode needs it; temperature 0 is greedy)</div>
   </div>
 </div>
 <script>
@@ -140,7 +143,7 @@ const store = {
 };
 let chats = store.get("chats", []);
 let currentId = store.get("currentId", null);
-let settings = Object.assign({ systemPrompt: "", maxTokens: 1024, thinking: false }, store.get("settings", {}));
+let settings = Object.assign({ systemPrompt: "", maxTokens: 1024, thinking: false, temperature: 0.6, topP: 0.95, topK: 20 }, store.get("settings", {}));
 let abortController = null;
 let modelState = { models: [], current: null, loading: null, switchable: false };
 let generating = false;
@@ -368,7 +371,7 @@ async function generate(chat) {
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: abortController.signal,
-      body: JSON.stringify({ messages: history, stream: true, max_tokens: settings.maxTokens, enable_thinking: !!(currentModel() && currentModel().thinking) && settings.thinking }),
+      body: JSON.stringify({ messages: history, stream: true, max_tokens: settings.maxTokens, temperature: settings.temperature, top_p: settings.topP, top_k: settings.topK, enable_thinking: !!(currentModel() && currentModel().thinking) && settings.thinking }),
     });
     if (!response.ok) {
       let detail = response.statusText;
@@ -442,13 +445,13 @@ $("themeBtn").onclick = () => {
 };
 const savedTheme = store.get("theme", null);
 if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-$("systemPrompt").value = settings.systemPrompt; $("maxTokens").value = settings.maxTokens; $("thinking").checked = settings.thinking;
+$("systemPrompt").value = settings.systemPrompt; $("maxTokens").value = settings.maxTokens; $("temperature").value = settings.temperature; $("topP").value = settings.topP; $("topK").value = settings.topK; $("thinking").checked = settings.thinking;
 const persistSettings = () => {
   const thinkingEnabled = !$("thinking").disabled;
-  settings = { systemPrompt: $("systemPrompt").value, maxTokens: Math.max(1, parseInt($("maxTokens").value, 10) || 1024), thinking: thinkingEnabled ? $("thinking").checked : settings.thinking };
+  settings = { systemPrompt: $("systemPrompt").value, maxTokens: Math.max(1, parseInt($("maxTokens").value, 10) || 1024), temperature: Math.max(0, parseFloat($("temperature").value) || 0), topP: Math.min(1, Math.max(0.05, parseFloat($("topP").value) || 1)), topK: Math.max(0, parseInt($("topK").value, 10) || 0), thinking: thinkingEnabled ? $("thinking").checked : settings.thinking };
   store.set("settings", settings);
 };
-["systemPrompt", "maxTokens", "thinking"].forEach((id) => $(id).addEventListener("change", persistSettings));
+["systemPrompt", "maxTokens", "temperature", "topP", "topK", "thinking"].forEach((id) => $(id).addEventListener("change", persistSettings));
 $("systemPrompt").addEventListener("input", persistSettings);
 
 $("modelSelect").addEventListener("change", (event) => switchModel(event.target.value));

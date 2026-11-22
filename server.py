@@ -4,7 +4,7 @@
     python server.py --model Qwen/Qwen3-1.7B --quantize int8
 
 POST /v1/chat/completions streams Server-Sent Events when "stream": true. The engine decodes greedily, so
-temperature/top_p are accepted for client compatibility but have no effect.
+temperature/top_p/top_k/seed turn on sampling for a request; without a temperature (or with 0) decoding is greedy.
 """
 import argparse
 import asyncio
@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from utils.tool_calls import ToolCallStream, parse_tool_calls, to_template_messages
 from utils.engine import Engine, STREAM_END
+from utils.sampling import SamplingParams
 
 WEB_DIR = Path(__file__).parent / "web"
 
@@ -65,8 +66,10 @@ class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     stream: bool = False
     max_tokens: int | None = Field(default=None, ge=1)
-    temperature: float | None = None  # accepted, ignored (greedy decoding)
-    top_p: float | None = None  # accepted, ignored
+    temperature: float | None = Field(default=None, ge=0)  # omitted or 0: greedy decoding; above 0: sampling
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    top_k: int | None = Field(default=None, ge=0)  # extension (vLLM-style); 0 or omitted keeps every token
+    seed: int | None = None  # makes a sampled reply reproducible
     enable_thinking: bool = False  # Qwen3: let the model reason inside <think> before answering
     tools: list[dict] | None = None  # OpenAI function definitions; the model may answer with tool_calls
     tool_choice: str | dict | None = None  # "none" suppresses tools; anything else behaves as "auto"
@@ -160,7 +163,8 @@ class ChatService:
         if len(prompt_ids) + 1 > self.max_context:
             raise HTTPException(400, f"Conversation is {len(prompt_ids)} tokens; the server's context limit is {self.max_context}. Start a new chat.")
         limit = min(limit, self.max_context - len(prompt_ids))
-        request = self.engine.add_request("", prompt_token_ids=prompt_ids)
+        sampling = SamplingParams(temperature=body.temperature, top_p=body.top_p if body.top_p is not None else 1.0, top_k=body.top_k or 0, seed=body.seed) if body.temperature else None
+        request = self.engine.add_request("", prompt_token_ids=prompt_ids, **({"sampling": sampling} if sampling is not None else {}))
         request.max_new_tokens = limit
         self.active += 1
         self.ensure_running()
