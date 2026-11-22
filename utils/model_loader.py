@@ -16,7 +16,7 @@ def resolve_decode_attention(device, decode_attention):
     return decode_attention
 
 def model_loader(model_name="Qwen/Qwen3-1.7B", device=None, dtype=None, use_sdpa=True, decode_attention=None, fuse_projections=True, quantize=None, allow_unverified=False, embedding_on_cpu=None):
-    if quantize not in (None, "int8", "int4"):
+    if quantize not in (None, "int8", "int4", "int4lite"):
         raise ValueError(f"Unknown quantization mode: {quantize}")
     if device is None:
         if torch.backends.mps.is_available():

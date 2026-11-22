@@ -182,3 +182,19 @@ Per layer, the resumed-prefill path (a short prompt behind the cached system pro
 ### v9.46 results (H200)
 
 Kernel launches fell as planned (1.7B 634 to 578, 8B 730 to 658), but the step time barely moved: short prompt 11.91 ms on the 1.7B (11.90 before) and 13.98 ms on the 8B (15.48 before); medium 12.50 and 24.77 ms; long 20.33 and 59.21 ms. The launches removed were cheap ones, so about 1 ms was the ceiling and only the 8B shows it. A 28-token and a 540-token step cost the same on the 1.7B (11.9 and 12.5 ms), so the step is a fixed Python-and-launcher cost of roughly 0.4 ms per layer. Shaving individual launches will not close the remaining gap; what would is removing the per-layer Python (a CUDA graph of the prefill, which needs fixed shapes, or the launcher bypass) or overlapping prefill with decode.
+
+## Mac single-stream decode: memory, not the kernel, caused the slow replies (v9.47, Apple M4, 16 GB)
+
+`diag_mac_decode.py` times each decode step (device synchronised) for one stream on MPS. Qwen3-4B, short prompt, thinking off:
+
+| Mode | Weights | Median ms/step | p90 / max ms | tok/s (median) |
+|---|---|---|---|---|
+| int4 (int4 + int8 copy) | 7.07 GB | 40 to 43 | 87 to 96 / 150 to 223 | 24 |
+| int8 | 4.80 GB | 49.7 | 51 / 59 | 20 |
+| int4lite (int4 only) | 3.44 GB | 38.5 | 41 to 46 / 52 (one 229 outlier) | 26 |
+
+The 1.7B has no spikes in either mode (int4 19.8 ms, p90 20.8; int8 24.5 ms), so the spread in the chat UI (10 to 20 tok/s) is memory pressure: swap was 11 to 17 GB used, and the int4 mode holds the int4 and the int8 weights at once. A microbenchmark of the matvecs shows int8 reaching about 100 GB/s and int4 about 70 GB/s; the four layer matmuls take 24.6 ms of the 4B's 40 ms step, the int8 `lm_head` 3.9 ms, leaving about 11 ms of norms, rotary, cache writes and dispatch. The int4 kernel costs about 170 us per extra row beyond two (about 5x the int8 kernel from 16 rows).
+
+New `int4lite` mode drops the int8 copy; rows beyond two go through the int4 kernel two at a time. Cost: first-token time for a 527-token cold prompt rises from 1.4 s to 8.5 s on the 4B; a 24-token prompt on the 8B takes 0.65 s. Qwen3-8B now runs on this Mac: 6.21 GB of weights, 62.7 ms per step, 15.9 tok/s, p90 63.4 ms.
+
+Also fixed: `Engine` took its device from the first parameter, which for a large model on MPS is the embedding table kept on the CPU, so the engine built CPU inputs and the first norm failed with "Passed CPU tensor to MPS op". It now uses the device of the final norm.

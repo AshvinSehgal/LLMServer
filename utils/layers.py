@@ -77,7 +77,8 @@ class Int4Linear(Int8Linear):
         return weight.device.type == "mps" and weight.dtype in (torch.float16, torch.bfloat16) and weight.shape[1] % group_size == 0 and weight.shape[1] % 32 == 0 and weight.shape[0] % 8 == 0
 
     @classmethod
-    def from_linear(cls, linear, group_size=None):
+    def from_linear(cls, linear, group_size=None, keep_int8=True):
+        """keep_int8=False drops the int8 copy (about half the weight memory); inputs of more than MAX_INT4_ROWS rows then run through the int4 kernel two rows at a time."""
         group_size = group_size or cls.GROUP_SIZE
         base = Int8Linear.from_linear(linear)
         if not cls.supports(linear, group_size):
@@ -94,10 +95,25 @@ class Int4Linear(Int8Linear):
             packed_rows.append(torch._convert_weight_to_int4pack((levels[:, 0::2] << 4) | levels[:, 1::2], 2))
             scale_zero[:, start:start + rows.shape[0], 0] = step.t().to(source.dtype)
             scale_zero[:, start:start + rows.shape[0], 1] = (minimum + 8 * step).t().to(source.dtype)
-        return cls(base.weight, base.scale, torch.cat(packed_rows, dim=0), scale_zero, group_size, base.bias)
+        layer = cls(base.weight, base.scale, torch.cat(packed_rows, dim=0), scale_zero, group_size, base.bias)
+        if not keep_int8:
+            layer.weight = None
+            layer.scale = None
+        return layer
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, self.in_features).contiguous()
+        if self.weight is None:  # lean layer: only the int4 weights exist
+            dtype = flat.dtype
+            flat = flat.to(self.scale_zero.dtype)
+            rows = flat.shape[0]
+            if rows <= self.MAX_INT4_ROWS:
+                output = torch._weight_int4pack_mm(flat, self.packed, self.group_size, self.scale_zero)
+            else:  # the kernel is a matrix-vector kernel: its cost grows linearly with rows, so prefill is slower than with an int8 copy
+                output = torch.cat([torch._weight_int4pack_mm(flat[start:start + self.MAX_INT4_ROWS], self.packed, self.group_size, self.scale_zero) for start in range(0, rows, self.MAX_INT4_ROWS)], dim=0)
+            if self.bias is not None:
+                output = output + self.bias
+            return output.to(dtype).reshape(*hidden_states.shape[:-1], self.out_features)
         if flat.shape[0] > self.MAX_INT4_ROWS or flat.dtype != self.scale_zero.dtype:
             return super().forward(hidden_states)
         output = torch._weight_int4pack_mm(flat, self.packed, self.group_size, self.scale_zero)
@@ -109,14 +125,15 @@ def quantize_linear_layers(module, mode="int8"):
     """Recursively replace every nn.Linear under module with a weight-only quantized layer.
 
     "int4" uses group-wise int4 for decoder layers; the vocabulary projection stays int8 because
-    its errors go straight into the logits.
+    its errors go straight into the logits. "int4lite" is the same without the int8 copy of the decoder
+    layers (about half the memory, slower prefill).
     """
-    if mode not in ("int8", "int4"):
+    if mode not in ("int8", "int4", "int4lite"):
         raise ValueError(f"Unknown quantization mode: {mode}")
     for name, child in module.named_children():
         if isinstance(child, nn.Linear):
-            use_int4 = mode == "int4" and name != "lm_head"
-            setattr(module, name, Int4Linear.from_linear(child) if use_int4 else Int8Linear.from_linear(child))
+            use_int4 = mode in ("int4", "int4lite") and name != "lm_head"
+            setattr(module, name, Int4Linear.from_linear(child, keep_int8=mode != "int4lite") if use_int4 else Int8Linear.from_linear(child))
         else:
             quantize_linear_layers(child, mode)
 

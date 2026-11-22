@@ -47,7 +47,8 @@ class Engine:
     def __init__(self, model, tokenizer, max_new_tokens, max_batch_size, max_num_batched_tokens, max_completed_requests=1000, completed_request_ttl_seconds=3600, prefill_chunk_size=None, kv_cache_num_blocks=500, kv_cache_block_size=500, stream_text=True, prefill_bucketing=True, packed_prefill=True, paged_decode=None, cuda_graphs=None, paged_context_limit=8192, ignore_eos=False, draft_model=None, num_draft_tokens=3):
         self.model = model
         self.tokenizer = tokenizer
-        self.device = next(model.parameters()).device
+        # The final norm always lives on the compute device; the first parameter can be an embedding table kept on the CPU (large models on MPS).
+        self.device = getattr(getattr(model, "norm", None), "weight", next(model.parameters())).device
         self.dtype = next(model.parameters()).dtype
         if max_new_tokens <= 0:
             raise ValueError(f"max_new_tokens is <= 0: {max_new_tokens}")

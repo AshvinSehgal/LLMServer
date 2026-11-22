@@ -345,7 +345,7 @@ def main():
     parser.add_argument("--reference-dtype", choices=("match", *CUSTOM_DTYPES), default="match", help="Hugging Face weight dtype; match uses --custom-dtype for a fair comparison")
     parser.add_argument("--fuse-projections", action=argparse.BooleanOptionalAction, default=True, help="Combine Q/K/V and gate/up projections in the custom model (default on; --no-fuse-projections to disable)")
     parser.add_argument("--reference-quantize", choices=("match", "none", "int8", "int4"), default="match", help="Hugging Face reference quantization; match applies the same int8 layers as --quantize so the comparison is like-for-like")
-    parser.add_argument("--quantize", choices=("int8", "int4"), default=None, help="Weight-only int8 quantization for the custom model (lossy; the Hugging Face reference stays unquantized)")
+    parser.add_argument("--quantize", choices=("int8", "int4", "int4lite"), default=None, help="Weight-only int8 quantization for the custom model (lossy; the Hugging Face reference stays unquantized)")
     parser.add_argument("--repeats", type=int, default=1, help="Measure multiple fresh requests per loaded model")
     parser.add_argument("--decode-attention", choices=("auto", "direct", "gather_sdpa"), default="auto", help="Decode attention path for the custom model")
     parser.add_argument("--compare-decode-attention", action="store_true", help="Measure both decode paths on one loaded custom model")

@@ -118,6 +118,15 @@ def test_engine_large_imbalanced_prefill_uses_bucketing_instead_of_packing():
     assert long_request.generated_token_ids == [60]
     assert short_request.generated_token_ids == [50]
 
+def test_engine_compute_device_is_the_final_norm_not_a_cpu_embedding_table():
+    model = Model(token_ids_by_call=[])
+    model.dummy_parameter = nn.Parameter(torch.zeros(1, device="meta"))  # stands for an embedding table kept off the compute device
+    model.norm = nn.LayerNorm(1)  # registered after the table, so next(parameters()) is the table
+    assert next(model.parameters()).device.type == "meta"
+    engine = Engine(model=model, tokenizer=Tokenizer(bos_token_id=3), max_new_tokens=20, max_batch_size=2, max_num_batched_tokens=20)
+    assert engine.device.type == "cpu"
+
+
 def test_engine_add_request():
     model = Model(token_ids_by_call=[])
     engine = Engine(model=model, tokenizer=Tokenizer(bos_token_id=3), max_new_tokens=20, max_batch_size=2, max_num_batched_tokens=20)

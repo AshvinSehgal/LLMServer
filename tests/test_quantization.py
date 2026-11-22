@@ -132,6 +132,34 @@ def test_int4_linear_matches_group_dequantized_weights_and_falls_back_for_larger
 
 
 @mps_only
+def test_int4lite_layer_drops_the_int8_copy_and_matches_the_full_layer_for_any_row_count():
+    torch.manual_seed(0)
+    linear = nn.Linear(128, 64, bias=True).to("mps", torch.float16)
+    full = Int4Linear.from_linear(linear, group_size=32)
+    lite = Int4Linear.from_linear(linear, group_size=32, keep_int8=False)
+    assert lite.weight is None and lite.scale is None
+    with torch.inference_mode():
+        for rows in (1, 2, 3, 7, 40):
+            hidden_states = torch.randn(1, rows, 128, device="mps", dtype=torch.float16)
+            expected = linear(hidden_states).float()
+            actual = lite(hidden_states)
+            assert actual.shape == expected.shape and actual.dtype == torch.float16
+            assert (actual.float() - expected).abs().max().item() < 0.5 * expected.abs().max().item()
+            if rows <= Int4Linear.MAX_INT4_ROWS:
+                assert torch.equal(actual, full(hidden_states))
+        assert lite(torch.randn(3, 128, device="mps", dtype=torch.float32)).dtype == torch.float32
+
+
+@mps_only
+def test_int4lite_mode_quantizes_decoder_layers_without_int8_buffers():
+    reference = tiny_reference().to("mps", torch.float16)
+    quantize_linear_layers(reference, "int4lite")
+    assert type(reference.lm_head) is Int8Linear
+    lite = [module for module in reference.modules() if isinstance(module, Int4Linear)]
+    assert lite and all(module.weight is None for module in lite)
+
+
+@mps_only
 def test_int4_mode_keeps_lm_head_int8_and_handles_unsupported_shapes():
     reference = tiny_reference().to("mps", torch.float16)
     reference.model.layers[0].mlp.down_proj = nn.Linear(64, 30, bias=False).to("mps", torch.float16)  # 30 % 8 != 0

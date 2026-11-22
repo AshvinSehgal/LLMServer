@@ -489,7 +489,7 @@ def main():
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
     parser.add_argument("--vllm-gpu-utilization", type=float, default=0.85)
     parser.add_argument("--vllm-python", default=None, help="Python interpreter to use for the vllm backend (e.g. a virtualenv that has vLLM and its own pinned PyTorch)")
-    parser.add_argument("--custom-quantize", default=None, choices=(None, "int8", "int4"))
+    parser.add_argument("--custom-quantize", default=None, choices=(None, "int8", "int4", "int4lite"))
     parser.add_argument("--profile", action="store_true", help="Write a kernel-level profile of the custom engine's decode steps")
     parser.add_argument("--profile-out", default="profile.txt")
     parser.add_argument("--json", default="result.json")
