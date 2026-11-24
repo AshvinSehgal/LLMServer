@@ -106,7 +106,8 @@ class Model(nn.Module):
     def quantize_int8(self):
         self.quantize("int8")
 
-    def forward(self, input_ids, pos_ids=None, causal_mask=None, kv_cache_manager=None, request_ids=None, block_tables=None, start_pos=None, input_lens=None, logit_rows=None, logit_positions=None, packed=False):
+    def forward(self, input_ids, pos_ids=None, causal_mask=None, kv_cache_manager=None, request_ids=None, block_tables=None, start_pos=None, input_lens=None, logit_rows=None, logit_positions=None, packed=False, layer_callback=None):
+        """layer_callback(layer_index), if given, is called after every decoder layer (the engine pauses a prefill pass there to decode other streams)."""
         hidden_states = self.embed(input_ids)
         batch_size, seq_len = input_ids.shape
         if pos_ids is None:
@@ -130,6 +131,8 @@ class Model(nn.Module):
                     hidden_states, normed = add_rms_norm(hidden_states, mlp_output, self.layers[layer_index + 1].input_layernorm.weight, eps)
                 else:
                     hidden_states = hidden_states + mlp_output
+                if layer_callback is not None:
+                    layer_callback(layer_index)
         else:
             for layer_index, layer in enumerate(self.layers):
                 hidden_states = layer(
@@ -144,6 +147,8 @@ class Model(nn.Module):
                     input_lens=input_lens,
                     packed=packed
                     )
+                if layer_callback is not None:
+                    layer_callback(layer_index)
         if logit_rows is not None:
             if logit_positions is None:
                 raise ValueError("logit_positions are required when logit_rows are provided")

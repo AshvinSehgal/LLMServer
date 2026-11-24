@@ -332,7 +332,8 @@ def build_engine(args, model_name, device, dtype):
     blocks_per_sequence = math.ceil(args.max_context / args.block_size)
     engine = Engine(model=model, tokenizer=tokenizer, max_new_tokens=args.max_new_tokens, max_batch_size=args.max_batch_size,
                     max_num_batched_tokens=args.max_num_batched_tokens, kv_cache_num_blocks=blocks_per_sequence * args.max_batch_size,
-                    kv_cache_block_size=args.block_size, stream_text=True, draft_model=draft_model, num_draft_tokens=args.draft_tokens)
+                    kv_cache_block_size=args.block_size, stream_text=True, draft_model=draft_model, num_draft_tokens=args.draft_tokens,
+                    prefill_interleave_layers=args.prefill_interleave_layers)
     engine.warmup_graphs()
     return engine, tokenizer
 
@@ -363,6 +364,8 @@ def parse_args(argv=None):
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--max-batch-size", type=int, default=2, help="conversations decoded together; the KV cache is sized for this many full-length conversations")
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    parser.add_argument("--prefill-interleave-layers", type=int, default=0, help="pause a prefill pass every N layers to decode the running streams (smoother streaming under load, slightly slower first token); 0 = never")
+    parser.add_argument("--prefill-interleave-layers", type=int, default=0, help="pause a prefill pass every N layers to decode the running streams (smoother streaming under load, slightly slower first token); 0 = never")
     parser.add_argument("--block-size", type=int, default=16)
     return parser.parse_args(argv)
 
