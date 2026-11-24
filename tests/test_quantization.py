@@ -132,6 +132,39 @@ def test_int4_linear_matches_group_dequantized_weights_and_falls_back_for_larger
 
 
 @mps_only
+@pytest.mark.parametrize("rows", [1, 2])
+def test_metal_int4_matvec_matches_a_float_reference(rows):
+    from utils import metal_int4
+    torch.manual_seed(1)
+    out_features, in_features = 70, 2560  # 70 is not a multiple of the 4 output rows per threadgroup
+    weight = torch.randn(out_features, in_features, device="mps", dtype=torch.float16) * 0.05
+    grouped = weight.float().reshape(out_features, in_features // 32, 32)
+    minimum = grouped.amin(-1)
+    step = ((grouped.amax(-1) - minimum) / 15).clamp_min(1e-6)
+    levels = ((grouped - minimum[..., None]) / step[..., None]).round().clamp_(0, 15).to(torch.uint8).reshape(out_features, in_features)
+    packed, scale_zero = metal_int4.pack(levels, step, minimum)
+    dequantized = (levels.reshape(out_features, -1, 32).float() * scale_zero[..., 0:1].float() + scale_zero[..., 1:2].float()).reshape(out_features, in_features)
+    x = torch.randn(rows, in_features, device="mps", dtype=torch.float16)
+    reference = x.float() @ dequantized.t()
+    assert (metal_int4.matvec(x, packed, scale_zero).float() - reference).abs().max().item() < 0.02 * reference.abs().max().item()
+
+
+@mps_only
+def test_int4_layer_uses_the_metal_kernel_and_agrees_with_apples_kernel(monkeypatch):
+    from utils import metal_int4
+    torch.manual_seed(2)
+    linear = nn.Linear(256, 96, bias=True).to("mps", torch.float16)
+    metal_layer = Int4Linear.from_linear(linear, group_size=32, keep_int8=False)
+    monkeypatch.setattr(Int4Linear, "USE_METAL", False)
+    apple_layer = Int4Linear.from_linear(linear, group_size=32, keep_int8=False)
+    assert metal_layer.metal and not apple_layer.metal
+    with torch.inference_mode():
+        for rows in (1, 2, 3, 5):
+            hidden_states = torch.randn(1, rows, 256, device="mps", dtype=torch.float16)
+            torch.testing.assert_close(metal_layer(hidden_states).float(), apple_layer(hidden_states).float(), atol=0.05, rtol=0.05)
+
+
+@mps_only
 def test_int4lite_layer_drops_the_int8_copy_and_matches_the_full_layer_for_any_row_count():
     torch.manual_seed(0)
     linear = nn.Linear(128, 64, bias=True).to("mps", torch.float16)

@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from utils.quant_kernels import w8a16_usable, w8a16_matmul
+from utils import metal_int4
 
 class Int8Linear(nn.Module):
     """Weight-only int8 linear layer with one scale per output channel.
@@ -64,6 +65,8 @@ class Int4Linear(Int8Linear):
     """
     MAX_INT4_ROWS = 2
     GROUP_SIZE = 32
+    USE_METAL = True  # the Metal kernel (utils/metal_int4.py) instead of Apple's _weight_int4pack_mm where it is available
+    metal = False
 
     def __init__(self, weight, scale, packed, scale_zero, group_size, bias=None):
         super().__init__(weight, scale, bias)
@@ -85,38 +88,51 @@ class Int4Linear(Int8Linear):
             return base
         source = linear.weight.detach()
         out_features, in_features = source.shape
+        use_metal = cls.USE_METAL and group_size == metal_int4.GROUP_SIZE and source.dtype == torch.float16 and metal_int4.available()
         packed_rows = []
-        scale_zero = torch.empty(in_features // group_size, out_features, 2, dtype=source.dtype, device=source.device)
+        if use_metal:
+            scale_zero = torch.empty(out_features, in_features // group_size, 2, dtype=source.dtype, device=source.device)
+        else:
+            scale_zero = torch.empty(in_features // group_size, out_features, 2, dtype=source.dtype, device=source.device)
         for start in range(0, out_features, cls.QUANTIZE_CHUNK_ROWS):
             rows = source[start:start + cls.QUANTIZE_CHUNK_ROWS].float().reshape(-1, in_features // group_size, group_size)
             minimum = rows.amin(dim=-1)
             step = ((rows.amax(dim=-1) - minimum) / 15).clamp_min(1e-6)
             levels = ((rows - minimum[..., None]) / step[..., None]).round().clamp_(0, 15).to(torch.uint8).reshape(-1, in_features)
-            packed_rows.append(torch._convert_weight_to_int4pack((levels[:, 0::2] << 4) | levels[:, 1::2], 2))
-            scale_zero[:, start:start + rows.shape[0], 0] = step.t().to(source.dtype)
-            scale_zero[:, start:start + rows.shape[0], 1] = (minimum + 8 * step).t().to(source.dtype)
+            if use_metal:
+                packed, chunk_scale_zero = metal_int4.pack(levels, step, minimum)
+                packed_rows.append(packed)
+                scale_zero[start:start + rows.shape[0]] = chunk_scale_zero.to(source.dtype)
+            else:
+                packed_rows.append(torch._convert_weight_to_int4pack((levels[:, 0::2] << 4) | levels[:, 1::2], 2))
+                scale_zero[:, start:start + rows.shape[0], 0] = step.t().to(source.dtype)
+                scale_zero[:, start:start + rows.shape[0], 1] = (minimum + 8 * step).t().to(source.dtype)
         layer = cls(base.weight, base.scale, torch.cat(packed_rows, dim=0), scale_zero, group_size, base.bias)
+        layer.metal = use_metal
         if not keep_int8:
             layer.weight = None
             layer.scale = None
         return layer
+
+    def int4_product(self, flat):
+        """flat [rows, K] in the weight dtype; any row count (the kernels read the weights once per call of at most MAX_INT4_ROWS rows)."""
+        step = min(self.MAX_INT4_ROWS, metal_int4.MAX_ROWS) if self.metal else self.MAX_INT4_ROWS
+        if flat.shape[0] <= step:
+            return metal_int4.matvec(flat, self.packed, self.scale_zero) if self.metal else torch._weight_int4pack_mm(flat, self.packed, self.group_size, self.scale_zero)
+        return torch.cat([self.int4_product(flat[start:start + step]) for start in range(0, flat.shape[0], step)], dim=0)
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, self.in_features).contiguous()
         if self.weight is None:  # lean layer: only the int4 weights exist
             dtype = flat.dtype
             flat = flat.to(self.scale_zero.dtype)
-            rows = flat.shape[0]
-            if rows <= self.MAX_INT4_ROWS:
-                output = torch._weight_int4pack_mm(flat, self.packed, self.group_size, self.scale_zero)
-            else:  # the kernel is a matrix-vector kernel: its cost grows linearly with rows, so prefill is slower than with an int8 copy
-                output = torch.cat([torch._weight_int4pack_mm(flat[start:start + self.MAX_INT4_ROWS], self.packed, self.group_size, self.scale_zero) for start in range(0, rows, self.MAX_INT4_ROWS)], dim=0)
+            output = self.int4_product(flat)  # a matrix-vector kernel: cost grows linearly with rows, so prefill is slower than with an int8 copy
             if self.bias is not None:
                 output = output + self.bias
             return output.to(dtype).reshape(*hidden_states.shape[:-1], self.out_features)
         if flat.shape[0] > self.MAX_INT4_ROWS or flat.dtype != self.scale_zero.dtype:
             return super().forward(hidden_states)
-        output = torch._weight_int4pack_mm(flat, self.packed, self.group_size, self.scale_zero)
+        output = self.int4_product(flat)
         if self.bias is not None:
             output = output + self.bias
         return output.reshape(*hidden_states.shape[:-1], self.out_features)
