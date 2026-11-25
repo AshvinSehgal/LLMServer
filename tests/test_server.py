@@ -231,3 +231,10 @@ def test_submit_turns_temperature_into_sampling_and_leaves_greedy_alone():
     assert zero_body.temperature == 0
     with pytest.raises(Exception):
         ChatRequest(messages=messages, temperature=-1)
+
+
+def test_parse_args_builds_and_reads_interleave_flag():
+    # argparse raises at construction if a flag is registered twice, which killed every server start once
+    from server import parse_args
+    assert parse_args([]).prefill_interleave_layers == 0
+    assert parse_args(["--prefill-interleave-layers", "6"]).prefill_interleave_layers == 6

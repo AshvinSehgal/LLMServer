@@ -365,7 +365,6 @@ def parse_args(argv=None):
     parser.add_argument("--max-batch-size", type=int, default=2, help="conversations decoded together; the KV cache is sized for this many full-length conversations")
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     parser.add_argument("--prefill-interleave-layers", type=int, default=0, help="pause a prefill pass every N layers to decode the running streams (smoother streaming under load, slightly slower first token); 0 = never")
-    parser.add_argument("--prefill-interleave-layers", type=int, default=0, help="pause a prefill pass every N layers to decode the running streams (smoother streaming under load, slightly slower first token); 0 = never")
     parser.add_argument("--block-size", type=int, default=16)
     return parser.parse_args(argv)
 
