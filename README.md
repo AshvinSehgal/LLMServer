@@ -172,3 +172,5 @@ The engine implements one decoder family (pre-norm layers, grouped-query attenti
 | Mistral (without sliding window) | |
 
 Not supported: sliding-window attention, attention/logit soft-capping, partial rotary, dynamic or long-context RoPE, fused qkv/gate_up checkpoints (Phi-3) and families with extra norms or embedding scaling (Gemma). Unlisted families are refused unless you pass `allow_unverified=True` to `model_loader`; check their output yourself. Gated models (Llama) need `HF_TOKEN` and an accepted license.
+
+- `--prefill-interleave-layers N` (server, default 0 = off): pause a prefill pass every N layers to decode the running streams. Measured on an H200 it did not lower time per token and raised first-token time, so leave it off (see `docs/results.md`).

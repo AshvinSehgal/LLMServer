@@ -215,8 +215,30 @@ Requests can now sample (`temperature` > 0 with `top_p`, `top_k`, `seed`); greed
 
 `utils/metal_int4.py` is now used by `Int4Linear` on MPS (float16 weights, group size 32) in both `int4` and `int4lite`; Apple's `_weight_int4pack_mm` remains the fallback (`Int4Linear.USE_METAL = False`, or no `torch.mps.compile_shader`). Qwen3-4B int4lite, single stream: minimum step 37.5 to 35.4 ms and median 38.5 to 36.7 ms (24 to 26 tok/s, now 26 to 27, under 13 to 18 GB of swap, so medians are noisy and the minimum is the cleaner figure, about 5 to 6%); a cold 527-token prompt (rows run two at a time through the kernel) 12.5 to 14.4 s with Apple's kernel in the same session against 6.5 s with the Metal one; decode in that run 24 to 25 against 27 tok/s. Tests compare the kernel with a float reference at one and two rows (70 output rows, which is not a multiple of the threadgroup's four) and the layer with Apple's kernel at 1, 2, 3 and 5 rows.
 
-## Interleaving prefill with decode (v9.50, untested on a GPU)
+## Interleaving prefill with decode (v9.50; H200 results below, v9.51)
 
 The serving gap to vLLM under load is the prefill step: it is host-bound (about 12 ms for the 1.7B, 15 ms for the 8B, GPU busy 3 to 7 ms) and atomic, so every decoding stream waits for it. v9.46 showed that trimming launches does not shrink it. v9.50 hides it instead: with `--prefill-interleave-layers N` the prefill forward pass pauses every N layers (`Model.forward(layer_callback=...)`), the event loop decodes the running streams and serves HTTP/SSE, and the pass resumes. The pass runs on a worker thread that is only active while the loop waits (`utils/stepped.py`), so exactly one thread runs at a time and no engine structure needs a lock. Safeguards: decoding in a pause is skipped when the cache cannot give every stream a block (a pass is never preempted); a request cancelled while its pass is paused keeps its blocks until the pass ends (`deferred_releases`), and its row is dropped from the pass's bookkeeping and sampling. Greedy output is token-identical with and without it (tested on a 4-layer model with a request arriving mid-decode), and `/api/info` reports `prefill_pauses`, `interleaved_decode_steps` and `interleaved_decode_s`.
 
 Expected effect, to be measured: a stream's tokens stop waiting for the whole 12 to 15 ms pass, so TPOT p50 at 32 req/s (1.7B, 5.4 ms against vLLM's 2.9) and 16 req/s (8B, 8.3 against 6.2) should fall toward vLLM's, at the price of a later first token (each pause adds a decode step to the pass: a few ms per pause). `chtc/bench_serve.sub` now runs `engine` (off) and `engine_il12`, `engine_il6`, `engine_il3` (pause every 12, 6, 3 layers) against vLLM, and no longer repeats the token-budget sweep that showed no effect.
+
+**H200 results (v9.51 run; the v9.50 run crashed on a duplicated argparse flag).** Pausing a prefill pass every N layers does not lower streaming latency; it only raises first-token time.
+
+| 1.7B at 32 req/s | TPOT p50 / p99 (ms) | TTFT p50 / p99 (ms) |
+|---|---|---|
+| engine (no interleave) | 5.2 / 7.3 | 27 / 96 |
+| every 12 layers | 5.3 / 7.8 | 40 / 146 |
+| every 6 layers | 5.2 / 7.6 | 54 / 220 |
+| every 3 layers | 4.9 / 8.7 | 99 / 270 |
+| vLLM | 2.9 / 3.3 | 30 / 130 |
+
+| 8B at 16 req/s | TPOT p50 / p99 (ms) | TTFT p50 / p99 (ms) |
+|---|---|---|
+| engine | 8.2 / 11.5 | 37 / 97 |
+| every 12 layers | 8.3 / 11.3 | 56 / 154 |
+| every 6 layers | 8.5 / 10.8 | 98 / 320 |
+| every 3 layers | 8.2 / 9.3 (p99 19.6) | 174 / 619 |
+| vLLM | 6.3 / 6.9 | 28 / 55 |
+
+Throughput is unchanged at 12 and 6 layers and about 5% lower at 3 (8B burst 28.3 to 24.7 req/s). The pauses do happen (8B every 3 layers: 3355 pauses, 3326 decode steps, 19.6 s inside pauses).
+
+Why it fails: time-sharing moves the stall, it does not remove it. A prefill pass costs 12 to 15 ms of host time whether or not decode steps are slotted into it, and the decode steps run inside the pass add their own cost, so a stream's mean time per token stays the same while the new request waits longer. The gap to vLLM is the cost of a separate prefill step; vLLM runs the decode rows in the same forward as the prefill chunk, paying the per-layer host cost once. Default stays 0 (off). A real fix is a mixed prefill-plus-decode step, which is a larger change.
