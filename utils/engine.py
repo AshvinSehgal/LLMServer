@@ -12,7 +12,7 @@ import warnings
 import os
 import numpy as np
 from transformers.convert_slow_tokenizer import bytes_to_unicode
-from utils.scheduler import Scheduler, SchedulerOutput
+from utils.scheduler import Scheduler
 from utils.request import Request, RequestStatus, RequestFinishReason, CompletedRequest
 from utils.batch import PrefillBatch, PackedPrefillBatch, DecodeBatch
 from utils.kv_cache import PagedKVCache, KVCacheExhaustedError
@@ -20,16 +20,12 @@ from utils.paged_attention import triton_attention_usable, paged_split_plan, DEF
 from utils.cuda_graph import CudaGraphDecodeRunner
 from utils import prefix_attention
 from utils.sampling import sample_token
-from utils.stepped import SteppedCall
 from utils.fused_ops import fused_ops_usable
-from utils.attention import SDPA_SUPPORTS_GQA
 from utils.speculative import SpeculativeDecoder
 
 STREAM_END = None
 BYTE_LEVEL_DECODER = {character: byte for byte, character in bytes_to_unicode().items()}
 MAX_PACKED_PREFILL_TOKENS = 512
-MAX_MIXED_PADDED_TOKENS = 4096  # decode rows x chunk length that a mixed step may pad
-MAX_MIXED_CONTEXT_TOKENS = 16384  # decode rows x longest context a mixed step may gather
 
 class ByteLevelStreamDecoder:
     def __init__(self, tokenizer):
@@ -49,7 +45,7 @@ class ByteLevelStreamDecoder:
         return self.utf8_decoder.decode(b"", final=True)
 
 class Engine:
-    def __init__(self, model, tokenizer, max_new_tokens, max_batch_size, max_num_batched_tokens, max_completed_requests=1000, completed_request_ttl_seconds=3600, prefill_chunk_size=None, kv_cache_num_blocks=500, kv_cache_block_size=500, stream_text=True, prefill_bucketing=True, packed_prefill=True, paged_decode=None, cuda_graphs=None, paged_context_limit=8192, ignore_eos=False, draft_model=None, num_draft_tokens=3, prefill_interleave_layers=0, mixed_step=False):
+    def __init__(self, model, tokenizer, max_new_tokens, max_batch_size, max_num_batched_tokens, max_completed_requests=1000, completed_request_ttl_seconds=3600, prefill_chunk_size=None, kv_cache_num_blocks=500, kv_cache_block_size=500, stream_text=True, prefill_bucketing=True, packed_prefill=True, paged_decode=None, cuda_graphs=None, paged_context_limit=8192, ignore_eos=False, draft_model=None, num_draft_tokens=3):
         self.model = model
         self.tokenizer = tokenizer
         # The final norm always lives on the compute device; the first parameter can be an embedding table kept on the CPU (large models on MPS).
@@ -72,14 +68,7 @@ class Engine:
         self.max_completed_requests = max_completed_requests
         self.completed_request_ttl = timedelta(seconds=completed_request_ttl_seconds)
         self.scheduler = Scheduler(max_batch_size, max_num_batched_tokens, prefill_chunk_size)
-        self.step_profile = {"steps": 0, "decode_steps": 0, "prefill_steps": 0, "schedule_s": 0.0, "decode_s": 0.0, "prefill_s": 0.0, "yield_s": 0.0, "decode_by_rows": {},
-                             "interleaved_decode_steps": 0, "interleaved_decode_s": 0.0, "prefill_pauses": 0, "mixed_steps": 0, "mixed_decode_rows": 0}
-        self.mixed_step = bool(mixed_step)  # decode the running streams inside the prefill forward pass (see mixed_decode_rows)
-        if prefill_interleave_layers < 0:
-            raise ValueError(f"prefill_interleave_layers must be >= 0: {prefill_interleave_layers}")
-        self.prefill_interleave_layers = prefill_interleave_layers  # pause a prefill pass every this many layers to decode running streams; 0 = never
-        self.inflight_prefill = set()  # requests of a prefill pass that is paused between layers
-        self.deferred_releases = []  # cancelled in-flight requests whose blocks are freed once the pass ends
+        self.step_profile = {"steps": 0, "decode_steps": 0, "prefill_steps": 0, "schedule_s": 0.0, "decode_s": 0.0, "prefill_s": 0.0, "yield_s": 0.0, "decode_by_rows": {}}
         self.active_requests = {}
         self.completed_requests = OrderedDict()
         self.stream_decoders = {}
@@ -288,16 +277,12 @@ class Engine:
         self.stream_decoders.pop(request_id, None)
         self.clear_output_queue(request)
         request.output_queue.put_nowait(STREAM_END)
-        if request in self.inflight_prefill:
-            self.deferred_releases.append(request)  # a paused prefill pass still writes its blocks; they are freed when it ends
-        else:
-            self.release_request_resources(request)
+        self.release_request_resources(request)
         self.archive_request(request)
         return True
     
     @torch.inference_mode()
-    def process_batch(self, batch, logit_rows, layer_callback=None):
-        extra = {} if layer_callback is None else {"layer_callback": layer_callback}
+    def process_batch(self, batch, logit_rows):
         return self.model(
             batch.input_ids, 
             batch.pos_ids, 
@@ -309,8 +294,7 @@ class Engine:
             input_lens=batch.input_lens,
             logit_rows=logit_rows,
             logit_positions=batch.last_token_indices,
-            packed=getattr(batch, "packed", False),
-            **extra
+            packed=getattr(batch, "packed", False)
             )
 
     def sample_batch(self, logits, requests=None):
@@ -381,68 +365,31 @@ class Engine:
             request.complete_decode()
             self.accept_generated_token(request, token_id)
 
-    def prefill_groups(self, scheduler_output):
-        """The forward passes a step's prefill work runs as: a list of (work, packed), work being [(request, chunk_len)]."""
+    def process_prefill_batch(self, scheduler_output):
         prefill_work = [(request, chunk_len) for request, chunk_len in zip(scheduler_output.prefill_requests, scheduler_output.prefill_token_counts) if request.status == RequestStatus.PREFILL]
         if not prefill_work:
-            return []
+            return
         lengths = [chunk_len for _, chunk_len in prefill_work]
         heavy_padding = len(lengths) > 1 and len(lengths) * max(lengths) >= 1.5 * sum(lengths)
         can_pack = self.packed_prefill and heavy_padding and sum(lengths) <= MAX_PACKED_PREFILL_TOKENS and all(request.num_computed_tokens == 0 for request, _ in prefill_work)
         if can_pack:
-            return [(prefill_work, True)]
-        if self.prefill_bucketing and heavy_padding:
+            self.process_prefill_work(prefill_work, packed=True)
+        elif self.prefill_bucketing and heavy_padding:
             buckets = {}
             for request, chunk_len in prefill_work:
                 buckets.setdefault(chunk_len.bit_length(), []).append((request, chunk_len))
-            return [(buckets[bucket], False) for bucket in sorted(buckets)]
-        return [(prefill_work, False)]
+            for bucket in sorted(buckets):
+                self.process_prefill_work(buckets[bucket])
+        else:
+            self.process_prefill_work(prefill_work)
 
-    def mixed_decode_rows(self, scheduler_output):
-        """Index of the prefill group whose forward pass also decodes the running streams, or None to decode them separately.
-
-        A prefill step is host-bound (about 12 ms of Python and launches for about 3 ms of GPU work), and it used to stall every stream
-        for its whole length. Decoding the streams as extra one-token rows of the same pass pays that host cost once. The rows are padded
-        to the chunk length and attend over their gathered context, so it is used only while that stays small.
-        """
-        decode_requests = scheduler_output.decode_requests
-        if (not self.mixed_step or not decode_requests or self.speculator is not None or self.prefill_interleave_layers
-                or not getattr(self.kv_cache, "batched_prefill", False) or not SDPA_SUPPORTS_GQA or not self.model.layers[0].self_attn.use_sdpa):
-            return None
-        groups = self.prefill_groups(scheduler_output)
-        candidates = [index for index, (work, packed) in enumerate(groups) if not packed]
-        if not candidates:
-            return None
-        index = min(candidates, key=lambda i: max(chunk_len for _, chunk_len in groups[i][0]))
-        longest_chunk = max(chunk_len for _, chunk_len in groups[index][0])
-        longest_context = max(request.num_computed_tokens + 1 for request in decode_requests)
-        if len(decode_requests) * longest_chunk > MAX_MIXED_PADDED_TOKENS or len(decode_requests) * longest_context > MAX_MIXED_CONTEXT_TOKENS:
-            return None
-        return index
-
-    def process_prefill_batch(self, scheduler_output, layer_callback=None, mixed_group=None):
-        """Runs the step's prefill work. With mixed_group (from mixed_decode_rows) that group's pass also decodes scheduler_output.decode_requests."""
-        for index, (work, packed) in enumerate(self.prefill_groups(scheduler_output)):
-            decode_requests = scheduler_output.decode_requests if index == mixed_group else ()
-            self.process_prefill_work(work, packed=packed, layer_callback=layer_callback, decode_requests=decode_requests)
-
-    def process_prefill_work(self, prefill_work, packed=False, layer_callback=None, decode_requests=()):
+    def process_prefill_work(self, prefill_work, packed=False):
         prefill_requests = [request for request, _ in prefill_work]
         chunk_lengths = [chunk_len for _, chunk_len in prefill_work]
-        decode_requests = list(decode_requests)
-        prefill_batch = PackedPrefillBatch(prefill_requests, self.device, self.dtype, chunk_lengths) if packed else PrefillBatch(prefill_requests, self.pad_token_id, self.device, self.dtype, chunk_lengths=chunk_lengths, decode_requests=decode_requests)
-        num_prefill = len(prefill_requests)
-        all_requests = prefill_requests + decode_requests
+        prefill_batch = PackedPrefillBatch(prefill_requests, self.device, self.dtype, chunk_lengths) if packed else PrefillBatch(prefill_requests, self.pad_token_id, self.device, self.dtype, chunk_lengths=chunk_lengths)
         final_rows = [row for row, (request, chunk_len) in enumerate(prefill_work) if request.num_computed_tokens + chunk_len == len(request.prefill_token_ids) and not request.needs_decode_resume]
-        final_rows += list(range(num_prefill, len(all_requests)))
-        logits = self.process_batch(prefill_batch, final_rows, layer_callback)
-        cancelled = {row for row, request in enumerate(all_requests) if request.status != (RequestStatus.PREFILL if row < num_prefill else RequestStatus.DECODING)}  # cancelled while the pass was paused
-        if decode_requests:
-            self.step_profile["mixed_steps"] += 1
-            self.step_profile["mixed_decode_rows"] += len(decode_requests)
+        logits = self.process_batch(prefill_batch, final_rows)
         for row, (request, chunk_len) in enumerate(prefill_work):
-            if row in cancelled:
-                continue
             old_complete = min(request.num_computed_tokens, len(request.prompt_token_ids)) // self.block_size
             request.advance_prefill(chunk_len)
             new_complete = min(request.num_computed_tokens, len(request.prompt_token_ids)) // self.block_size
@@ -464,15 +411,10 @@ class Engine:
                     self.kv_cache.hash_to_block_id[digest] = physical_id
             if request.num_computed_tokens == len(request.prefill_token_ids):
                 request.complete_prefill()
-        kept_rows = [position for position, row in enumerate(final_rows) if row not in cancelled]
-        if kept_rows:
-            kept_requests = [all_requests[final_rows[position]] for position in kept_rows]
-            next_token_ids = self.sample_batch(logits[kept_rows] if cancelled else logits, kept_requests)
-            for position, token_id in zip(kept_rows, next_token_ids):
-                row = final_rows[position]
-                if row >= num_prefill:
-                    all_requests[row].complete_decode()
-                self.accept_generated_token(all_requests[row], token_id)
+        if final_rows:
+            next_token_ids = self.sample_batch(logits, [prefill_requests[row] for row in final_rows])
+            for row, token_id in zip(final_rows, next_token_ids):
+                self.accept_generated_token(prefill_requests[row], token_id)
 
     def remove_finished_and_cancelled_requests(self):
         self.scheduler.running[:] = [request for request in self.scheduler.running if request.status not in (RequestStatus.FINISHED, RequestStatus.CANCELLED)]
@@ -510,53 +452,6 @@ class Engine:
         self.remove_finished_and_cancelled_requests()
         return bool(self.scheduler.waiting or self.scheduler.running)
     
-    def decoding_requests(self):
-        return [request for request in self.scheduler.running if request.status == RequestStatus.DECODING]
-
-    async def process_prefill_interleaved(self, scheduler_output):
-        """The prefill step, paused every `prefill_interleave_layers` layers so the running streams decode (and their tokens reach the clients)
-        in between, instead of all waiting for the whole host-bound pass. One thread runs at a time (see utils/stepped.py), so no locks are needed.
-
-        Decoding in a pause is skipped when the cache could not give every stream a block: a pass is never preempted. A request cancelled
-        while the pass is paused keeps its blocks until the pass ends.
-        """
-        if not self.decoding_requests():
-            self.process_prefill_batch(scheduler_output)
-            return
-        every = self.prefill_interleave_layers
-        last_layer = len(self.model.layers) - 1
-        profile = self.step_profile
-
-        def run_pass(pause):
-            def callback(layer_index):
-                if (layer_index + 1) % every == 0 and layer_index < last_layer:
-                    pause()
-            self.process_prefill_batch(scheduler_output, layer_callback=callback)
-
-        call = SteppedCall(run_pass)
-        self.inflight_prefill = set(scheduler_output.prefill_requests)
-        try:
-            done = call.start()
-            while not done:
-                profile["prefill_pauses"] += 1
-                ready = [request for request in self.decoding_requests() if request not in self.inflight_prefill]
-                if ready and self.kv_cache.num_free_blocks + len(self.kv_cache.idle_lru) >= len(ready):
-                    started = time.perf_counter()
-                    decode_output = SchedulerOutput()
-                    decode_output.decode_requests = ready
-                    self.process_decode_batch(decode_output)
-                    self.remove_finished_and_cancelled_requests()
-                    profile["interleaved_decode_steps"] += 1
-                    profile["interleaved_decode_s"] += time.perf_counter() - started
-                await asyncio.sleep(0)
-                done = call.resume()
-        finally:
-            call.close()
-            self.inflight_prefill = set()
-            deferred, self.deferred_releases = self.deferred_releases, []
-            for request in deferred:
-                self.release_request_resources(request)
-
     async def run(self):
         profile = self.step_profile
         clock = time.perf_counter
@@ -564,19 +459,14 @@ class Engine:
             t0 = clock()
             scheduler_output = self.schedule_step()
             t1 = clock()
-            mixed_group = self.mixed_decode_rows(scheduler_output) if scheduler_output.prefill_requests else None
-            rows = 0 if mixed_group is not None else len(scheduler_output.decode_requests)
-            if mixed_group is None:
-                self.process_decode_batch(scheduler_output)
-                self.remove_finished_and_cancelled_requests()
+            rows = len(scheduler_output.decode_requests)
+            self.process_decode_batch(scheduler_output)
+            self.remove_finished_and_cancelled_requests()
             t2 = clock()
             await asyncio.sleep(0)
             t3 = clock()
             had_prefill = bool(scheduler_output.prefill_requests)
-            if had_prefill and self.prefill_interleave_layers:
-                await self.process_prefill_interleaved(scheduler_output)
-            else:
-                self.process_prefill_batch(scheduler_output, mixed_group=mixed_group)
+            self.process_prefill_batch(scheduler_output)
             self.remove_finished_and_cancelled_requests()
             t4 = clock()
             await asyncio.sleep(0)

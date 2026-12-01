@@ -2,8 +2,7 @@ import torch
 from utils.request import RequestStatus
 
 class PrefillBatch:
-    def __init__(self, requests, pad_token_id, device, dtype, chunk_lengths=None, decode_requests=()):
-        """Prefill chunks, optionally followed by one-token decode rows (a decode row is a chunk of length 1 at the end of its context)."""
+    def __init__(self, requests, pad_token_id, device, dtype, chunk_lengths=None):
         if not requests:
             raise ValueError(f"Empty requests not allowed: {requests}")
         if pad_token_id is None:
@@ -16,13 +15,6 @@ class PrefillBatch:
             remaining_prompt = len(request.prefill_token_ids) - request.num_computed_tokens
             if chunk_length <= 0 or chunk_length > remaining_prompt:
                 raise ValueError(f"Invalid prefill chunk length: request_id: {request.request_id}, chunk_length: {chunk_length}, remaining_prompt: {remaining_prompt}")
-        for request in decode_requests:
-            if not request.generated_token_ids:
-                raise ValueError(f"Decode request must have at least one generated token: {request.request_id}")
-        token_lists = [request.prefill_token_ids[request.num_computed_tokens:request.num_computed_tokens + length] for request, length in zip(requests, chunk_lengths)]
-        token_lists += [[request.generated_token_ids[-1]] for request in decode_requests]
-        chunk_lengths = list(chunk_lengths) + [1] * len(decode_requests)
-        requests = list(requests) + list(decode_requests)
         self.requests = requests
         self.request_ids = [request.request_id for request in self.requests]
         self.block_tables = [request.block_table for request in self.requests]
@@ -33,7 +25,7 @@ class PrefillBatch:
         self.prompt_lengths = torch.tensor(self.input_lens, device=device, dtype=torch.long)
         self.max_prompt_length = max(self.input_lens)
         self.last_token_indices = self.prompt_lengths - 1
-        self.input_ids = torch.tensor([tokens + [self.pad_token_id] * (self.max_prompt_length - length) for tokens, length in zip(token_lists, self.input_lens)], device=device, dtype=torch.long)
+        self.input_ids = torch.tensor([request.prefill_token_ids[start:end] + [self.pad_token_id] * (self.max_prompt_length - length) for request, start, end, length in zip(self.requests, self.start_pos, self.end_pos, self.input_lens)], device=device, dtype=torch.long)
         self.padding_mask = torch.tensor([[index < length for index in range(self.max_prompt_length)] for length in self.input_lens], device=device, dtype=torch.bool)
         self.pos_ids = torch.tensor([list(range(start, end)) + [0] * (self.max_prompt_length - length) for start, end, length in zip(self.start_pos, self.end_pos, self.input_lens)], device=device, dtype=torch.long)
         key_positions = torch.arange(max(self.end_pos), device=device).view(1, 1, 1, -1)

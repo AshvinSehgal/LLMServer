@@ -260,3 +260,7 @@ To measure: `condor_submit chtc/bench_serve.sub` runs the engine with and withou
 Burst throughput is about the same (1.7B 3656 to 3711 tok/s, 8B 2142 to 2147). 224 of 397 prefill steps mixed on the 1.7B and 252 of 399 on the 8B, about 4 decode rows each. From the step profile, a mixed step averages about 26 ms on the 1.7B and 46 ms on the 8B, against about 15 and 24 ms for a prefill step plus a decode step. The cause is not measured; the likeliest is the masked attention path the mixed pass takes (context gather, per-request mask, a new tensor shape on almost every step, which on cuDNN means new plans, see the v9.37 results). The flag stays off.
 
 The `bench_serve_any80.sub` run in the same period landed on an RTX PRO 6000 Blackwell, which this PyTorch build cannot run; the file now requires compute capability below 10.
+
+## Removal of both serving experiments (v9.53)
+
+Interleaved prefill (`--prefill-interleave-layers`, v9.50) and the mixed step (`--mixed-step`, v9.52) did not improve serving latency, so their code, flags and tests are removed. The two sections above record what was tried and measured; the code is in git history (789e819 and f19632c).
