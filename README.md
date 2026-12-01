@@ -2,7 +2,9 @@
 
 LLMServer is an educational LLM inference engine built from scratch with Python and PyTorch. The goal is to understand and implement the pieces hidden by high-level APIs such as `model.generate()`, progressing from a manual generation loop toward continuous batching, KV-cache management and paged attention.
 
-The project currently targets the Qwen3 architecture and uses Hugging Face only for the tokenizer, configuration, reference model and pretrained weights.
+It runs Qwen3, Qwen2/2.5, Llama and Mistral models on Apple Silicon (MPS) and NVIDIA GPUs (CUDA, with custom Triton kernels), and uses Hugging Face only for the tokenizer, configuration, reference model and pretrained weights.
+
+New to the code? [docs/overview.md](docs/overview.md) explains how it fits together, what changed after v7 and how each kernel works; [docs/results.md](docs/results.md) has every measurement.
 
 ## Current features
 
@@ -39,17 +41,31 @@ Prefill writes each request's keys and values into blocks referenced by its bloc
 
 ```text
 utils/
-├── attention.py      # Grouped-query self-attention
-├── batch.py          # Prefill and decode batch construction
-├── engine.py         # Generation loop, streaming and request handling
-├── kv_cache.py       # Paged KV-cache manager and legacy contiguous cache
-├── layers.py         # RMSNorm, RoPE and MLP components
-├── model.py          # Decoder layer and complete transformer model
-├── model_loader.py   # Hugging Face configuration and weight loading
-├── request.py        # Request state and lifecycle
-└── scheduler.py      # Continuous batching and token budgeting
+├── engine.py           # Run loop, request lifecycle, paged decode, prefix-cache bookkeeping
+├── scheduler.py        # Continuous batching and token budgeting
+├── request.py          # Request state and lifecycle
+├── batch.py            # Prefill (padded and packed) and decode batch construction
+├── model.py            # Decoder layer and complete transformer model
+├── attention.py        # Grouped-query self-attention and its prefill/decode paths
+├── layers.py           # RMSNorm, RoPE, MLP, int8 and int4 linear layers
+├── kv_cache.py         # Paged KV cache and prefix-cache blocks
+├── model_loader.py     # Streams Hugging Face weights in layer by layer
+├── weights.py          # Memory-mapped safetensors reader
+├── architecture.py     # Describes a Hugging Face model; refuses unsupported families
+├── paged_attention.py  # Triton split-KV paged decode attention (CUDA)
+├── fused_ops.py        # Triton add+RMSNorm, SiLU*up, Q/K norm + rotary + KV write (CUDA)
+├── quant_kernels.py    # Triton int8 weight-only matmul (CUDA)
+├── metal_int4.py       # Metal int4 matrix-vector kernel (MPS)
+├── cuda_graph.py       # CUDA-graph replay of the decode step
+├── prefix_attention.py # cuDNN / flash attention for long prompts
+├── speculative.py      # Draft-model speculative decoding
+├── sampling.py         # Temperature, top-k, top-p, seed
+└── tool_calls.py       # Tool-call parsing for the chat server
 
-tests/                # Unit and Hugging Face parity tests
+server.py, web/         # OpenAI-compatible API and chat UI
+benchmark*.py, bench_*.py, serve_bench.py, diag_*.py, eval_quality.py, agreement_check.py   # Benchmarks and diagnostics
+chtc/                   # HTCondor submit files and the job script
+tests/                  # Unit, kernel and Hugging Face parity tests
 ```
 
 ## Installation
@@ -59,7 +75,7 @@ Create a virtual environment and install the current dependencies:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install torch transformers pytest pytest-asyncio
+pip install torch transformers safetensors pytest pytest-asyncio fastapi uvicorn
 ```
 
 The first model-parity test run downloads `Qwen/Qwen3-1.7B` through Hugging Face unless it is already cached.
@@ -95,7 +111,7 @@ python benchmark.py --matrix --custom-dtype fp16 --matrix-prompt-tokens 16,128 -
 
 `--custom-dtype fp32` provides a matching full-precision baseline; the default `source` uses the dtype produced by the installed Transformers loader, which may be FP32 even if the checkpoint declares BF16. FP16 can change generated tokens, so compare output quality on your own prompts before using it as a default. For application code, pass `dtype=torch.float16` to `model_loader()` to select the same mode.
 
-Use `--fuse-projections` to benchmark one combined Q/K/V projection and one combined gate/up projection per layer. Fusion is opt-in because its gain on MPS was small in the measured batch-2 case. The engine now packs initial mixed-length prefill chunks into one block-diagonal attention call when padding would otherwise add at least 50% extra token positions and the packed total is at most 512 tokens. Larger or resumed chunks use length bucketing. Pass `packed_prefill=False` or `prefill_bucketing=False` to disable either path. Compare padded, bucketed and packed modes with `python benchmark.py --mixed-prefill-tokens 16,128 --max-new-tokens 32 --repeats 3`.
+Q/K/V and gate/up projections are fused into one matmul each by default; `--no-fuse-projections` benchmarks the separate projections. The engine now packs initial mixed-length prefill chunks into one block-diagonal attention call when padding would otherwise add at least 50% extra token positions and the packed total is at most 512 tokens. Larger or resumed chunks use length bucketing. Pass `packed_prefill=False` or `prefill_bucketing=False` to disable either path. Compare padded, bucketed and packed modes with `python benchmark.py --mixed-prefill-tokens 16,128 --max-new-tokens 32 --repeats 3`.
 
 RMSNorm uses PyTorch's native operation by default to reduce MPS dispatch overhead. Set `use_native=False` on an `RMSNorm` module to compare with the original explicit FP32-normalization implementation.
 
@@ -114,16 +130,16 @@ The profiler also labels RMSNorm, paged-cache writes and reads, and direct paged
 
 The engine loop does not call `.item()`, `.cpu()` or print GPU tensors per token. Sampling converts one batch of selected token IDs to Python for stopping and streaming; this is an intentional device-to-host boundary. The benchmark synchronizes the device only at measurement boundaries.
 
-Scaled dot-product attention is available as an opt-in path for full attention and cached prefill: add `--sdpa` to `benchmark.py` to compare it with the default eager path. Direct paged decode remains on its separate path. The eager path remains the default because low-precision SDPA can differ from the Hugging Face eager reference; benchmark and validate token IDs on your target GPU before enabling it by default.
+Prefill uses PyTorch's scaled dot-product attention by default; `--no-sdpa` in `benchmark.py` selects the manual (eager) attention for comparison. Low-precision SDPA can differ slightly from the Hugging Face eager reference, which `agreement_check.py` scores against float32.
 For decode attention, `--decode-attention gather_sdpa` selects a gather-plus-SDPA alternative. Use `--compare-decode-attention --repeats 3` to compare it with direct paged reads on one loaded custom model.
 For a single request, this path shares each KV head across its query-head group instead of repeating cached K/V tensors. When the request's physical KV blocks are consecutive, the cache also returns a view instead of concatenating those blocks; fragmented or shared layouts keep the original fallback.
-The gather-plus-SDPA decode path is now the default when `model_loader()` targets MPS. It matched Hugging Face greedy token IDs and reached 11.27 median decode tokens/s versus 9.93 for direct paged reads in a three-run test on one prompt. CPU and CUDA retain direct paged reads by default; `--decode-attention direct` overrides the MPS choice.
+The gather-plus-SDPA decode path is now the default when `model_loader()` targets MPS. It matched Hugging Face greedy token IDs and reached 11.27 median decode tokens/s versus 9.93 for direct paged reads in a three-run test on one prompt. CPU keeps direct paged reads by default and CUDA uses the Triton paged kernel; `--decode-attention direct` overrides the MPS choice.
 
 ## Development status
 
-The single-request model, custom transformer implementation, multi-request scheduler, paged KV cache, chunked prefill, prefix caching, speculative decoding, CUDA kernels and an OpenAI-compatible server (streaming, tool calling) are implemented. The CUDA path is benchmarked against vLLM in [docs/results.md](docs/results.md); the listed CHTC experiments (speculative decoding, int8, serving under load, long contexts, other model families) are prepared but not yet run.
+The single-request model, custom transformer implementation, multi-request scheduler, paged KV cache, chunked prefill, prefix caching, speculative decoding, CUDA kernels and an OpenAI-compatible server (streaming, tool calling) are implemented. Everything is benchmarked against Hugging Face and vLLM on an H200 in [docs/results.md](docs/results.md): decode is 0.88x to 1.17x of vLLM, first-token time is level at short prompts and 0.6x to 0.9x at 16k to 32k tokens, and serving under load trails vLLM on time per token (each prefill step stalls decoding; two attempts to fix it did not help and were removed).
 
-This repository is a learning project rather than a production-ready inference server. It runs on one GPU (no tensor parallelism), decodes greedily only, and supports the decoder families listed below.
+This repository is a learning project rather than a production-ready inference server. It runs on one GPU (no tensor parallelism), decodes greedily by default with optional sampling, and supports the decoder families listed below.
 
 
 ## Running the GPU comparison on CHTC
@@ -141,6 +157,10 @@ condor_submit chtc/bench_quant.sub              # int8 weight-only: GEMM microbe
 condor_submit chtc/bench_serve.sub              # Poisson-arrival load test: server.py vs vllm serve
 condor_submit chtc/bench_long.sub               # 4k / 16k / 32k-token prompts
 condor_submit chtc/bench_families.sub           # Qwen2.5, Llama 3.1, Mistral
+condor_submit chtc/bench_serve_any80.sub        # the serving test on any 80 GB A100/H100 (only 5 H200 slots exist)
+condor_submit chtc/bench_diag.sub               # long-context decode and prefill-attention diagnostics
+condor_submit chtc/bench_prefillstep.sub        # where one prefill step's time goes (Python, launches, GPU)
+# fetch results: chtc/fetch_results.sh <user@submit-node>
 ```
 
 Jobs from the multi-model files write `llmserver_results_<tag>.tar.gz`. `STATUS.txt` starts with `code version:` (the `VERSION` file) so a stale sync is obvious.
