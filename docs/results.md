@@ -243,8 +243,20 @@ Throughput is unchanged at 12 and 6 layers and about 5% lower at 3 (8B burst 28.
 
 Why it fails: time-sharing moves the stall, it does not remove it. A prefill pass costs 12 to 15 ms of host time whether or not decode steps are slotted into it, and the decode steps run inside the pass add their own cost, so a stream's mean time per token stays the same while the new request waits longer. The gap to vLLM is the cost of a separate prefill step; vLLM runs the decode rows in the same forward as the prefill chunk, paying the per-layer host cost once. Default stays 0 (off). A real fix is a mixed prefill-plus-decode step, which is a larger change.
 
-## Mixed prefill-plus-decode step (v9.52, untested on a GPU)
+## Mixed prefill-plus-decode step (v9.52; H200 results below)
 
 Interleaving did not help because the engine pays the per-layer host cost of a forward pass twice per step, once for the prefill and once for the decode. `--mixed-step` (`Engine(mixed_step=True)`) decodes the running streams inside the prefill pass: each stream is one extra one-token row of the prefill batch (`PrefillBatch(..., decode_requests=...)`), at the end of its context, so the pass pays the host cost once. The rows are padded to the chunk length and read their context through the existing batched resumed-chunk attention path, so mixing is used only on CUDA with SDPA, when `decode rows x chunk length <= 4096` and `decode rows x longest context <= 16384`, with no speculative decoding and no interleaving; otherwise the step decodes separately as before. Greedy output is token-identical (test: `tests/test_mixed_step.py`).
 
 To measure: `condor_submit chtc/bench_serve.sub` runs the engine with and without `--mixed-step` against vLLM. Compare TPOT p50/p99 (target: toward vLLM's 2.9 ms at 32 req/s on the 1.7B, 6.3 ms at 16 req/s on the 8B), TTFT and throughput, and `mixed_steps` / `mixed_decode_rows` in `serve_engine_mixed_info.json`. The risk is the decode rows' context gather and mask cost inside the pass; CUDA-graph decode (used for decode-only steps) is skipped for mixed rows.
+
+**H200 results.** The mixed step is slower than decoding separately.
+
+| Model, rate | engine TPOT p50 / p99, TTFT p50 / p99 (ms) | `--mixed-step` | vLLM |
+|---|---|---|---|
+| 1.7B, 32 req/s | 5.3 / 7.5, 27 / 91 | 6.1 / 9.6, 33 / 107 | 2.9 / 3.3, 32 / 131 |
+| 8B, 16 req/s | 8.3 / 11.5, 36 / 98 | 10.6 / 18.9, 60 / 160 | 6.3 / 6.9, 30 / 62 |
+| 8B, 2 req/s | 5.8 / 7.4, 30 / 84 | 6.0 / 19.0, 35 / 497 | 5.9 / 6.8, 29 / 64 |
+
+Burst throughput is about the same (1.7B 3656 to 3711 tok/s, 8B 2142 to 2147). 224 of 397 prefill steps mixed on the 1.7B and 252 of 399 on the 8B, about 4 decode rows each. From the step profile, a mixed step averages about 26 ms on the 1.7B and 46 ms on the 8B, against about 15 and 24 ms for a prefill step plus a decode step. The cause is not measured; the likeliest is the masked attention path the mixed pass takes (context gather, per-request mask, a new tensor shape on almost every step, which on cuDNN means new plans, see the v9.37 results). The flag stays off.
+
+The `bench_serve_any80.sub` run in the same period landed on an RTX PRO 6000 Blackwell, which this PyTorch build cannot run; the file now requires compute capability below 10.

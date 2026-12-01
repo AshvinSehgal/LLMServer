@@ -24,7 +24,7 @@ request_memory          = 64GB
 request_disk            = 100GB
 +WantGPULab             = true
 +GPUJobLength           = "short"
-require_gpus = (Capability >= 8.0)
+require_gpus = (Capability >= 8.0) && (Capability < 10.0)
 gpus_minimum_memory     = 80000
 
 # rates are colon-separated (queue-from splits on commas); "inf" sends every request at once
