@@ -50,3 +50,4 @@ chtc/*.out
 chtc/*.err
 llmserver_results*.tar.gz
 docs/overview.md
+conversation.md

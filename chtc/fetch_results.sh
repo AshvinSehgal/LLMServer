@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pulls every results tarball from a CHTC submit node and unpacks each into results/<tag>/.
 # usage: chtc/fetch_results.sh <user@submit-node> [remote dir, default: LLMServer] [--dry-run]
-#   e.g. chtc/fetch_results.sh asehgal9@ap2002.chtc.wisc.edu
+#   e.g. chtc/fetch_results.sh <netid>@<submit-node>.chtc.wisc.edu
 set -e
 HOST=$1
 if [ -z "$HOST" ]; then echo "usage: $0 <user@submit-node> [remote dir] [--dry-run]" >&2; exit 1; fi

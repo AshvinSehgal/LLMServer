@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copies this repo folder to a CHTC submit node, skipping secrets, caches and large local files.
 # usage: chtc/transfer_to_chtc.sh <user@submit-node> [remote dir, default: LLMServer] [--dry-run]
-#   e.g. chtc/transfer_to_chtc.sh asehgal9@ap2002.chtc.wisc.edu
+#   e.g. chtc/transfer_to_chtc.sh <netid>@<submit-node>.chtc.wisc.edu
 set -e
 HOST=$1
 if [ -z "$HOST" ]; then echo "usage: $0 <user@submit-node> [remote dir] [--dry-run]" >&2; exit 1; fi
